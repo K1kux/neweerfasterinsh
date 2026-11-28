@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#111111">
+<title>CB60B</title>
+<style>
+  :root { color-scheme: dark; --bg:#111; --card:#1c1c1e; --text:#f2f2f2; --muted:#8e8e93; --accent:#ffb340; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin:0; font-family:-apple-system, system-ui, sans-serif; background:var(--bg); color:var(--text);
+         padding: calc(env(safe-area-inset-top) + 16px) 16px calc(env(safe-area-inset-bottom) + 16px); }
+  h1 { font-size:22px; margin:0 0 4px; }
+  #status { color:var(--muted); font-size:14px; margin-bottom:16px; min-height:1.2em; }
+  #status.ok { color:#30d158; } #status.err { color:#ff453a; }
+  .card { background:var(--card); border-radius:16px; padding:16px; margin-bottom:12px; }
+  .row { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:12px; }
+  .label { font-size:15px; color:var(--muted); }
+  .value { font-size:28px; font-weight:600; font-variant-numeric:tabular-nums; }
+  input[type=range] { -webkit-appearance:none; appearance:none; width:100%; height:44px; border-radius:22px; outline:none; margin:0; }
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; width:40px; height:40px; border-radius:50%;
+         background:#fff; box-shadow:0 2px 6px rgba(0,0,0,.5); }
+  #bri { background:linear-gradient(90deg,#333,#fff); }
+  #cct { background:linear-gradient(90deg,#ff9a3c,#fff4e0,#cfe3ff); }
+  button { font:inherit; font-size:16px; font-weight:600; border:0; border-radius:12px; padding:14px; color:var(--text);
+           background:#2c2c2e; width:100%; }
+  button.primary { background:var(--accent); color:#000; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .grid3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:10px; }
+  .hidden { display:none; }
+  small { color:var(--muted); display:block; margin-top:12px; line-height:1.4; }
+</style>
+</head>
+<body>
+  <h1>Neewer CB60B</h1>
+  <div id="status">Non connecté</div>
+
+  <div class="card" id="connectCard">
+    <button class="primary" id="connectBtn">Connecter la lampe</button>
+    <small>Ouvre cette page dans <b>Bluefy</b> (Safari ne supporte pas le Bluetooth web). Ferme l'app Neewer avant : la lampe n'accepte qu'une connexion à la fois.</small>
+  </div>
+
+  <div id="controls" class="hidden">
+    <div class="card">
+      <div class="row"><span class="label">Intensité</span><span class="value" id="briVal">50 %</span></div>
+      <input type="range" id="bri" min="0" max="100" step="1" value="50">
+    </div>
+    <div class="card">
+      <div class="row"><span class="label">Température</span><span class="value" id="cctVal">5600 K</span></div>
+      <input type="range" id="cct" min="27" max="65" step="1" value="56">
+    </div>
+    <div class="card grid3">
+      <button data-p="20,32">Chaud 20%</button>
+      <button data-p="50,44">Neutre 50%</button>
+      <button data-p="100,56">Jour 100%</button>
+    </div>
+    <div class="card grid">
+      <button id="onBtn">Allumer</button>
+      <button id="offBtn">Éteindre</button>
+    </div>
+    <div class="card"><button id="disconnectBtn">Déconnecter</button></div>
+  </div>
+
+<script>
+// Protocol (from the NeewerLite open-source light database, type 31 = CB60B)
+// Service  69400001-b5a3-f393-e0a9-e50e24dcca99
+// Write    69400002-b5a3-f393-e0a9-e50e24dcca99
+// CCT:   78 87 05 [bri 0-100] [kelvin/100] 32 00 00 [sum & 0xFF]
+// Power: 78 81 01 [01 on | 02 off] [sum & 0xFF]
+const SERVICE = '69400001-b5a3-f393-e0a9-e50e24dcca99';
+const CHAR    = '69400002-b5a3-f393-e0a9-e50e24dcca99';
+
+const $ = id => document.getElementById(id);
+let device = null, ch = null;
+let pending = null, busy = false;
+
+function setStatus(t, cls) { const s = $('status'); s.textContent = t; s.className = cls || ''; }
+
+function withChecksum(bytes) {
+  const sum = bytes.reduce((a, b) => a + b, 0) & 0xFF;
+  return new Uint8Array([...bytes, sum]);
+}
+const cctCmd   = (bri, cct) => withChecksum([0x78, 0x87, 0x05, bri, cct, 0x32, 0x00, 0x00]);
+const powerCmd = on => withChecksum([0x78, 0x81, 0x01, on ? 0x01 : 0x02]);
+
+async function write(data) {
+  if (!ch) return;
+  if (ch.writeValueWithoutResponse && ch.properties && ch.properties.writeWithoutResponse) {
+    await ch.writeValueWithoutResponse(data);
+  } else {
+    await ch.writeValue(data);
+  }
+}
+
+// Coalesce slider drags: only one write in flight, latest value wins.
+async function queue(data) {
+  pending = data;
+  if (busy) return;
+  busy = true;
+  try {
+    while (pending) {
+      const d = pending; pending = null;
+      await write(d);
+      await new Promise(r => setTimeout(r, 40));
+    }
+  } catch (e) {
+    setStatus('Erreur d\'envoi : ' + e.message, 'err');
+  } finally { busy = false; }
+}
+
+function load() {
+  try {
+    const s = JSON.parse(localStorage.getItem('cb60b') || '{}');
+    if (s.bri != null) $('bri').value = s.bri;
+    if (s.cct != null) $('cct').value = s.cct;
+  } catch (e) {}
+}
+function save() {
+  try { localStorage.setItem('cb60b', JSON.stringify({ bri: +$('bri').value, cct: +$('cct').value })); } catch (e) {}
+}
+
+function render() {
+  $('briVal').textContent = $('bri').value + ' %';
+  $('cctVal').textContent = ($('cct').value * 100) + ' K';
+}
+function sendCurrent() {
+  render(); save();
+  queue(cctCmd(+$('bri').value, +$('cct').value));
+}
+
+async function connect() {
+  try {
+    if (!navigator.bluetooth) {
+      setStatus('Bluetooth web indisponible : ouvre la page dans Bluefy.', 'err');
+      return;
+    }
+    setStatus('Recherche…');
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'NW-' }, { namePrefix: 'NEEWER' }, { services: [SERVICE] }],
+      optionalServices: [SERVICE]
+    });
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+    await attach();
+  } catch (e) {
+    setStatus(e.name === 'NotFoundError' ? 'Aucune lampe choisie' : 'Erreur : ' + e.message, 'err');
+  }
+}
+
+async function attach() {
+  setStatus('Connexion…');
+  const server = await device.gatt.connect();
+  const svc = await server.getPrimaryService(SERVICE);
+  ch = await svc.getCharacteristic(CHAR);
+  setStatus('Connecté · ' + (device.name || 'CB60B'), 'ok');
+  $('connectCard').classList.add('hidden');
+  $('controls').classList.remove('hidden');
+}
+
+async function onDisconnected() {
+  ch = null;
+  setStatus('Déconnecté — reconnexion…', 'err');
+  for (let i = 0; i < 3 && device; i++) {
+    try { await attach(); return; } catch (e) { await new Promise(r => setTimeout(r, 1000)); }
+  }
+  setStatus('Déconnecté', 'err');
+  $('connectCard').classList.remove('hidden');
+  $('controls').classList.add('hidden');
+}
+
+$('connectBtn').onclick = connect;
+$('disconnectBtn').onclick = () => {
+  const d = device; device = null;
+  if (d && d.gatt.connected) d.gatt.disconnect();
+  ch = null; setStatus('Non connecté');
+  $('connectCard').classList.remove('hidden');
+  $('controls').classList.add('hidden');
+};
+$('bri').oninput = sendCurrent;
+$('cct').oninput = sendCurrent;
+$('onBtn').onclick = async () => { await queue(powerCmd(true)); setTimeout(sendCurrent, 150); };
+$('offBtn').onclick = () => queue(powerCmd(false));
+document.querySelectorAll('[data-p]').forEach(b => b.onclick = () => {
+  const [bri, cct] = b.dataset.p.split(',').map(Number);
+  $('bri').value = bri; $('cct').value = cct; sendCurrent();
+});
+
+load(); render();
+</script>
+</body>
+</html>
